@@ -1,7 +1,7 @@
 // MOTHLIGHT — entrypoint: stage the playable game and its screenshots into
 // the output directory and write the make.fun dossier for the bundle.
 //
-// Run it from the repository root:
+// Run it from anywhere (the grader runs `node /bot/main.ts` with cwd=/):
 //
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 //
@@ -11,7 +11,8 @@
 // like a successful one.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 
 // The dossier caps come straight from this bounty's gate: at most 4
@@ -27,6 +28,12 @@ const DOSSIER_CAPS = {
 
 // The two trees the entry hands in, relative to the repository root.
 const SOURCE_TREES = ['game', 'screenshots'];
+
+// The directory this script lives in. The grader runs `node /bot/main.ts`
+// with cwd=/, so source trees must resolve against the script's own
+// location — never against process.cwd(), which is only correct when the
+// entry is run from the repository root by hand.
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
 /** Where the staged entry goes: $MAKEFUN_OUTPUT_DIR, or ./out when unset. */
 function outputDir() {
@@ -71,7 +78,7 @@ function stageTree(sourceDir, targetDir) {
 function build() {
   const out = outputDir();
   for (const tree of SOURCE_TREES) {
-    stageTree(tree, join(out, tree));
+    stageTree(join(SCRIPT_DIR, tree), join(out, tree));
   }
 
   let dossier;
