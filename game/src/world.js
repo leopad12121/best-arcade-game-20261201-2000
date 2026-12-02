@@ -1,443 +1,469 @@
-// The night garden itself: moth, pollen, thornbats, waves, scoring, combo,
-// golden blooms, particles and floating score text. Pure simulation — no DOM,
-// no drawing; render.js paints whatever this holds.
+// MOTHLIGHT — the world: state, waves, movement, dash, collisions, scoring,
+// combo, pickups, the Grand Thornbat boss, near-miss bonuses, particles.
+// Everything random draws from the world's seeded RNG, so `?seed=N` replays
+// the same night. No DOM, no network, no storage here — pure game logic.
+
 import { CFG, PALETTE } from './config.js';
-import { mulberry32, range, int, pick, angle } from './random.js';
+import { makeRng } from './random.js';
+
+const FLOWER_COLORS = ['#ff9ecf', '#ffd76a', '#b79cff', '#8fd0ff', '#ff8fa3', '#c9f29b'];
+const TAU = Math.PI * 2;
+
+export function waveComp(wave) {
+  const boss = wave % CFG.boss.everyWave === 0;
+  return {
+    pollen: boss
+      ? 8
+      : Math.min(CFG.waves.pollenBase + (wave - 1) * CFG.waves.pollenPerWave, CFG.waves.pollenCap),
+    patrol: Math.min(CFG.bats.patrolCountBase + (wave - 1), CFG.bats.patrolCountCap),
+    swoopers: wave >= CFG.bats.swooperFirstWave ? Math.min(wave - 2, CFG.bats.swooperMax) : 0,
+    spinners: wave >= CFG.bats.spinnerFirstWave ? Math.min(wave - 4, CFG.bats.spinnerMax) : 0,
+    boss,
+  };
+}
 
 export function createWorld(seed, opts = {}) {
-  const rng = mulberry32(seed);
+  const rng = makeRng(seed);
   const world = {
     seed,
     rng,
+    demo: !!opts.demo,
     time: 0,
-    demo: !!opts.demo, // attract mode behind the title screen: no death, no banners
-    wave: 1,
-    waveTime: 0,
+    wave: 0,
+    waveTimer: 0,
     score: 0,
     combo: 1,
-    comboTime: 0,
+    comboTimer: 0,
+    comboPulse: 0,
+    bestCombo: 1,
     lives: CFG.lives,
-    best: opts.best || 0,
+    best: 0,
     over: false,
-    overReason: '',
-    banner: null, // { text, sub, t }
-    bannerT: 0,
-    bloomSpawned: false,
-    bloom: null,
+    deathCause: '',
+    slowT: 0,
+    trauma: 0,
+    hitStop: 0,
+    banner: null,
+    pendingWave: false,
+    bossWave: false,
+    bossDefeated: false,
+    bossSummonT: 0,
+    stats: { pollenEaten: 0, nearMisses: 0, timeSurvived: 0, wavesCleared: 0 },
+    moth: {
+      x: CFG.viewW / 2, y: CFG.viewH / 2 + 40,
+      vx: 0, vy: 0, angle: -Math.PI / 2, flap: 0,
+      trail: [], dashT: 0, dashCd: 0, dashX: 0, dashY: -1, dashId: 0,
+      invuln: 0, shieldT: 0,
+    },
     pollen: [],
     bats: [],
+    boss: null,
+    bloom: null,
+    shieldBloom: null,
+    moonpetal: null,
+    bloomSpawned: false,
+    shieldSpawned: false,
+    petalSpawned: false,
     particles: [],
     floats: [],
-    trail: [],
-    shake: 0,
+    flowers: [],
     stars: [],
     fireflies: [],
-    flowers: [],
-    moon: { x: 830, y: 88, r: 42 },
-    moth: null,
   };
-  buildGarden(world);
-  resetMoth(world);
-  startWave(world, 1);
+
+  // Decorative garden, fixed by the seed.
+  for (let i = 0; i < 90; i++) {
+    world.stars.push({ x: rng.range(0, CFG.viewW), y: rng.range(0, 600), r: rng.range(0.6, 1.8), tw: rng.range(0, TAU) });
+  }
+  for (let i = 0; i < 16; i++) {
+    world.flowers.push({
+      x: 20 + (i / 15) * (CFG.viewW - 40) + rng.range(-18, 18),
+      h: rng.range(28, 66),
+      color: rng.pick(FLOWER_COLORS),
+      petals: rng.int(5, 6),
+      sway: rng.range(0, TAU),
+    });
+  }
+  for (let i = 0; i < 24; i++) {
+    world.fireflies.push({ x: rng.range(0, CFG.viewW), y: rng.range(80, 600), phase: rng.range(0, TAU), speed: rng.range(0.3, 0.9) });
+  }
   return world;
 }
 
-function buildGarden(world) {
-  const { rng } = world;
-  const { w, h } = CFG.field;
-  for (let i = 0; i < CFG.stars; i++) {
-    world.stars.push({
-      x: range(rng, 0, w),
-      y: range(rng, 0, CFG.groundY - 30),
-      r: range(rng, 0.6, 1.8),
-      phase: range(rng, 0, Math.PI * 2),
-      speed: range(rng, 0.4, 1.4),
-    });
-  }
-  for (let i = 0; i < CFG.fireflies; i++) {
-    world.fireflies.push({
-      x: range(rng, 20, w - 20),
-      y: range(rng, 60, CFG.groundY - 60),
-      phase: range(rng, 0, Math.PI * 2),
-      speed: range(rng, 0.3, 0.9),
-      drift: range(rng, 6, 22),
-    });
-  }
-  const colors = ['#b48cff', '#7ec8ff', '#ffd75e', '#ff9ecf', '#c9a2ff'];
-  for (let i = 0; i < CFG.flowers; i++) {
-    world.flowers.push({
-      x: range(rng, 16, w - 16),
-      y: CFG.groundY + range(rng, 14, 56),
-      h: range(rng, 22, 46),
-      color: pick(rng, colors),
-      petals: int(rng, 5, 6),
-      sway: range(rng, 0, Math.PI * 2),
-    });
-  }
-}
+// ---- spawning ---------------------------------------------------------------
 
-function resetMoth(world) {
-  world.moth = {
-    x: CFG.field.w / 2,
-    y: CFG.field.h / 2 + 40,
-    vx: 0,
-    vy: 0,
-    face: 0, // facing angle, radians
-    wing: 0, // wing-flap phase
-    dashT: 0, // dash burst remaining
-    dashCd: 0, // dash cooldown remaining
-    invuln: 0, // hit/dash invulnerability remaining
-    dashDir: { x: 1, y: 0 },
-  };
-  world.trail = [];
-}
-
-function pollenCountFor(wave) {
-  return Math.min(CFG.bats.pollenBase + wave, CFG.bats.pollenCap);
-}
-
-function patrolCountFor(wave) {
-  return Math.min(CFG.bats.patrolBase + wave, CFG.bats.patrolCap);
-}
-
-function batSpeedFor(wave) {
-  return CFG.bats.baseSpeed * Math.pow(CFG.bats.speedPerWave, wave - 1);
+function farFromMoth(world, x, y, min) {
+  const m = world.moth;
+  return Math.hypot(x - m.x, y - m.y) >= min;
 }
 
 function spawnPollen(world, count) {
-  const { rng } = world;
   for (let i = 0; i < count; i++) {
-    world.pollen.push({
-      x: range(rng, 50, CFG.field.w - 50),
-      y: range(rng, 70, CFG.groundY - 50),
-      phase: range(rng, 0, Math.PI * 2),
-      bob: range(rng, 0.5, 1.2),
-    });
+    let x = 0;
+    let y = 0;
+    let ok = false;
+    for (let tries = 0; tries < 40 && !ok; tries++) {
+      x = world.rng.range(70, CFG.viewW - 70);
+      y = world.rng.range(100, 560);
+      ok = farFromMoth(world, x, y, 140);
+      if (ok) {
+        for (const p of world.pollen) {
+          if (Math.hypot(p.x - x, p.y - y) < 80) { ok = false; break; }
+        }
+      }
+    }
+    world.pollen.push({ x, y, phase: world.rng.range(0, TAU), r: CFG.pollen.radius });
   }
 }
 
-function spawnBats(world) {
-  const { rng } = world;
-  const wave = world.wave;
-  const speed = batSpeedFor(wave);
-  const nPatrol = patrolCountFor(wave);
-  for (let i = 0; i < nPatrol; i++) {
-    world.bats.push({
-      kind: 'patrol',
-      x: range(rng, 80, CFG.field.w - 80),
-      y: range(rng, 60, 300),
-      vx: 0,
-      vy: 0,
-      speed: speed * range(rng, 0.85, 1.15),
-      tx: range(rng, 80, CFG.field.w - 80),
-      ty: range(rng, 60, 320),
-      phase: range(rng, 0, Math.PI * 2),
-      flap: range(rng, 0, Math.PI * 2),
-    });
+function spawnBat(world, kind) {
+  const m = world.moth;
+  let x = 0;
+  let y = 0;
+  for (let tries = 0; tries < 30; tries++) {
+    x = world.rng.range(80, CFG.viewW - 80);
+    y = world.rng.range(90, 420);
+    if (Math.hypot(x - m.x, y - m.y) > 220) break;
   }
-  if (wave >= CFG.bats.swooperFromWave) {
-    const n = Math.min(wave - CFG.bats.swooperFromWave + 1, CFG.bats.swooperCap);
-    for (let i = 0; i < n; i++) {
-      world.bats.push({
-        kind: 'swooper',
-        x: range(rng, 100, CFG.field.w - 100),
-        y: range(rng, 50, 150),
-        vx: 0,
-        vy: 0,
-        speed: speed * 1.25,
-        state: 'hover',
-        stateT: range(rng, 0.6, CFG.bats.swoopHover),
-        tx: 0,
-        ty: 0,
-        phase: range(rng, 0, Math.PI * 2),
-        flap: range(rng, 0, Math.PI * 2),
-      });
-    }
+  const bat = {
+    kind, x, y, vx: 0, vy: 0,
+    phase: world.rng.range(0, TAU),
+    state: 'hover', t: world.rng.range(0.5, 1.5),
+    tx: x, ty: y, angle: 0,
+    nearArmed: false, nearCd: 0,
+    orbit: null,
+  };
+  if (kind === 'spinner') {
+    const f = world.rng.pick(world.flowers);
+    bat.orbit = { cx: f.x, cy: CFG.groundY - 90, r: CFG.bats.spinnerRadius, ang: world.rng.range(0, TAU), speed: world.rng.range(0.9, 1.3) };
+    bat.x = bat.orbit.cx + Math.cos(bat.orbit.ang) * bat.orbit.r;
+    bat.y = bat.orbit.cy + Math.sin(bat.orbit.ang) * bat.orbit.r;
   }
-  if (wave >= CFG.bats.spinnerFromWave) {
-    const n = Math.min(wave - CFG.bats.spinnerFromWave + 1, CFG.bats.spinnerCap);
-    for (let i = 0; i < n; i++) {
-      const flower = pick(rng, world.flowers);
-      world.bats.push({
-        kind: 'spinner',
-        ax: flower.x,
-        ay: CFG.groundY - flower.h - 6,
-        orbit: angle(rng),
-        radius: CFG.bats.spinnerRadius,
-        speed: CFG.bats.spinnerSpeed * (rng() < 0.5 ? 1 : -1),
-        x: flower.x + CFG.bats.spinnerRadius,
-        y: CFG.groundY - flower.h - 6,
-        vx: 0,
-        vy: 0,
-        phase: range(rng, 0, Math.PI * 2),
-        flap: range(rng, 0, Math.PI * 2),
-      });
-    }
-  }
+  world.bats.push(bat);
+  return bat;
 }
 
-export function startWave(world, wave) {
-  world.wave = wave;
-  world.waveTime = 0;
-  world.bloomSpawned = false;
-  world.bloom = null;
+function spawnBoss(world) {
+  world.boss = {
+    x: CFG.viewW / 2, y: 150, vx: 0, vy: 0,
+    hp: CFG.boss.hp, maxHp: CFG.boss.hp,
+    state: 'hover', t: 2.0, tx: 0, ty: 0,
+    angle: Math.PI / 2, hitByDash: -1, flash: 0,
+    nearArmed: false, nearCd: 0,
+  };
+}
+
+export function startWave(world, n) {
+  world.wave = n;
+  world.waveTimer = 0;
+  const comp = waveComp(n);
+  world.bossWave = comp.boss;
+  world.bossDefeated = false;
+  world.bossSummonT = CFG.boss.summonEvery;
   world.pollen = [];
   world.bats = [];
-  spawnPollen(world, pollenCountFor(wave));
-  spawnBats(world);
+  world.boss = null;
+  world.bloom = null;
+  world.shieldBloom = null;
+  world.moonpetal = null;
+  world.bloomSpawned = false;
+  world.shieldSpawned = false;
+  world.petalSpawned = false;
+  spawnPollen(world, comp.pollen);
+  for (let i = 0; i < comp.patrol; i++) spawnBat(world, 'patrol');
+  for (let i = 0; i < comp.swoopers; i++) spawnBat(world, 'swooper');
+  for (let i = 0; i < comp.spinners; i++) spawnBat(world, 'spinner');
+  if (comp.boss) {
+    spawnBoss(world);
+    world.banner = { text: `WAVE ${n} — THE GRAND THORNBAT`, sub: 'Dash through it while it charges!', t: CFG.waves.bannerTime + 0.6, dur: CFG.waves.bannerTime + 0.6 };
+  }
 }
 
-// Place a golden bloom at an exact spot with a full timer (screenshot staging:
-// the bloom shot needs one alive at capture time, far from the moth so the
-// autopilot does not eat it first).
+// Pickups the screenshot driver can plant on demand.
 export function placeBloom(world, x, y) {
-  world.bloom = {
-    x: Math.max(60, Math.min(CFG.field.w - 60, x)),
-    y: Math.max(70, Math.min(CFG.groundY - 60, y)),
-    t: CFG.bloom.life,
-    phase: world.rng() * Math.PI * 2,
-  };
+  world.bloom = { x, y, t: CFG.bloom.life };
   world.bloomSpawned = true;
 }
-
-function spawnBloom(world) {
-  const { rng } = world;
-  // The richest food grows near the danger: beside a random bat.
-  const bat = world.bats.length > 0 ? pick(rng, world.bats) : null;
-  const bx = bat ? bat.x : CFG.field.w / 2;
-  const by = bat ? bat.y : 200;
-  const x = Math.max(60, Math.min(CFG.field.w - 60, bx + range(rng, -140, 140)));
-  const y = Math.max(70, Math.min(CFG.groundY - 60, by + range(rng, -90, 90)));
-  world.bloom = { x, y, t: CFG.bloom.life, phase: range(rng, 0, Math.PI * 2) };
-  world.bloomSpawned = true;
+export function placeShieldBloom(world, x, y) {
+  world.shieldBloom = { x, y, t: CFG.shieldBloom.life };
+  world.shieldSpawned = true;
+}
+export function placeMoonpetal(world, x, y) {
+  world.moonpetal = { x, y, t: CFG.moonpetal.life };
+  world.petalSpawned = true;
 }
 
-function burst(world, x, y, color, n, speed) {
-  for (let i = 0; i < n; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const s = speed * (0.3 + Math.random() * 0.7);
+// ---- particles & floating text ----------------------------------------------
+
+export function burst(world, x, y, color, count, speed = 160) {
+  for (let i = 0; i < count; i++) {
+    const a = world.rng.range(0, TAU);
+    const s = world.rng.range(speed * 0.3, speed);
     world.particles.push({
       x, y,
-      vx: Math.cos(a) * s,
-      vy: Math.sin(a) * s,
-      t: 0,
-      life: 0.4 + Math.random() * 0.35,
-      color,
-      size: 1.5 + Math.random() * 2.5,
+      vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: world.rng.range(0.35, 0.8), maxLife: 0.8,
+      color, size: world.rng.range(1.5, 4),
     });
   }
 }
 
-function floatText(world, x, y, text, color) {
-  world.floats.push({ x, y, text, color, t: 0, life: 1.1 });
+function floatText(world, x, y, text, color, size = 20) {
+  world.floats.push({ x, y, text, color, size, life: 1.1, maxLife: 1.1 });
 }
 
+// ---- scoring -----------------------------------------------------------------
+
 function collectPollen(world, p, sfx) {
-  const gain = CFG.pollen.baseScore * world.combo;
-  world.score += gain;
-  floatText(world, p.x, p.y - 14, `+${gain}`, PALETTE.gold);
-  burst(world, p.x, p.y, PALETTE.pollen, 10, 90);
-  world.combo = Math.min(world.combo + 1, CFG.pollen.comboMax);
-  world.comboTime = CFG.pollen.comboWindow;
+  world.score += CFG.pollen.basePoints * world.combo;
+  floatText(world, p.x, p.y - 14, `+${CFG.pollen.basePoints * world.combo}`, PALETTE.pollen);
+  burst(world, p.x, p.y, PALETTE.pollen, 10, 140);
+  world.stats.pollenEaten++;
+  world.combo = Math.min(world.combo + 1, CFG.combo.max);
+  world.comboTimer = CFG.combo.window;
+  world.comboPulse = 0.3;
+  world.bestCombo = Math.max(world.bestCombo, world.combo);
   if (sfx) sfx.collect(world.combo);
 }
 
-function collectBloom(world, sfx) {
-  world.score += CFG.bloom.value;
-  floatText(world, world.bloom.x, world.bloom.y - 24, `+${CFG.bloom.value}`, '#ffb62e');
-  burst(world, world.bloom.x, world.bloom.y, '#ffb62e', 22, 150);
-  burst(world, world.bloom.x, world.bloom.y, '#fff3b0', 10, 90);
-  world.bloom = null;
-  if (sfx) sfx.bloom();
-}
-
-export function tryDash(world, sfx) {
+export function hitMoth(world, cause, sfx) {
   const m = world.moth;
-  if (world.over || m.dashCd > 0 || m.dashT > 0) return false;
-  m.dashT = CFG.moth.dashTime;
-  m.dashCd = CFG.moth.dashCooldown;
-  m.invuln = Math.max(m.invuln, CFG.moth.dashInvuln);
-  if (sfx) sfx.dash();
-  return true;
-}
-
-// A hit the game itself caused (bat touch). Returns true when a life was lost.
-export function hitMoth(world, sfx, reason = 'Thornbat! −1 life') {
-  const m = world.moth;
-  if (world.over || world.demo || m.invuln > 0) return false;
-  world.lives -= 1;
-  world.combo = 1;
-  world.comboTime = 0;
-  world.shake = 9;
-  m.invuln = CFG.moth.hitInvuln;
-  m.vx = -m.vx * 0.4;
-  m.vy = -m.vy * 0.4;
-  burst(world, m.x, m.y, '#ff6b7a', 16, 160);
-  floatText(world, m.x, m.y - 26, reason, PALETTE.red);
-  if (sfx) sfx.hit();
-  if (world.lives <= 0) {
-    world.over = true;
-    world.overReason = reason;
-    burst(world, m.x, m.y, PALETTE.mothBody, 30, 200);
-    if (sfx) sfx.gameOver();
-  }
-  return true;
-}
-
-// Test / screenshot staging only: force one hit regardless of invulnerability.
-export function forceHit(world, sfx) {
-  world.moth.invuln = 0;
-  return hitMoth(world, sfx);
-}
-
-function clearWave(world, sfx) {
-  const bonus = CFG.waveBonus * world.wave;
-  world.score += bonus;
-  if (world.demo) {
-    // Attract mode just rolls into the next wave, no banner, no bonus text.
-    startWave(world, world.wave + 1);
+  if (m.invuln > 0 || world.over) return;
+  if (m.shieldT > 0) {
+    // The shield bloom eats the hit instead of a life.
+    m.shieldT = 0;
+    m.invuln = 1.0;
+    world.trauma = Math.max(world.trauma, 0.5);
+    burst(world, m.x, m.y, PALETTE.shield, 22, 260);
+    floatText(world, m.x, m.y - 30, 'SHIELD SAVED YOU', PALETTE.shield, 22);
+    if (sfx) sfx.shieldBreak();
     return;
   }
-  world.banner = { text: `WAVE ${world.wave} CLEAR`, sub: `+${bonus} bonus` };
-  world.bannerT = CFG.clearBanner;
-  if (sfx) sfx.waveClear();
-}
-
-function updateBats(world, dt) {
-  const m = world.moth;
-  for (const b of world.bats) {
-    b.flap += dt * 11;
-    if (b.kind === 'patrol') {
-      const dx = b.tx - b.x;
-      const dy = b.ty - b.y;
-      const d = Math.hypot(dx, dy);
-      if (d < 24) {
-        b.tx = range(world.rng, 60, CFG.field.w - 60);
-        b.ty = range(world.rng, 50, 340);
-      } else {
-        b.vx = (dx / d) * b.speed;
-        b.vy = (dy / d) * b.speed + Math.sin(world.time * 2 + b.phase) * 22;
-      }
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-    } else if (b.kind === 'swooper') {
-      b.stateT -= dt;
-      if (b.state === 'hover') {
-        b.x += Math.sin(world.time * 1.6 + b.phase) * 26 * dt;
-        b.y += Math.cos(world.time * 1.1 + b.phase) * 14 * dt;
-        if (b.stateT <= 0) {
-          b.state = 'telegraph';
-          b.stateT = CFG.bats.swoopTelegraph;
-          b.tx = m.x;
-          b.ty = m.y;
-        }
-      } else if (b.state === 'telegraph') {
-        if (b.stateT <= 0) {
-          b.state = 'dive';
-          const dx = b.tx - b.x;
-          const dy = b.ty - b.y;
-          const d = Math.hypot(dx, dy) || 1;
-          b.vx = (dx / d) * CFG.bats.swoopSpeed;
-          b.vy = (dy / d) * CFG.bats.swoopSpeed;
-          b.stateT = 0.9;
-        }
-      } else if (b.state === 'dive') {
-        b.x += b.vx * dt;
-        b.y += b.vy * dt;
-        if (b.stateT <= 0 || b.y > CFG.groundY - 20 || b.x < 20 || b.x > CFG.field.w - 20) {
-          b.state = 'recover';
-          b.stateT = 0.8;
-        }
-      } else {
-        // recover: drift back up, then hover again
-        b.y -= 46 * dt;
-        if (b.stateT <= 0) {
-          b.state = 'hover';
-          b.stateT = CFG.bats.swoopHover;
-        }
-      }
-    } else if (b.kind === 'spinner') {
-      b.orbit += b.speed * dt;
-      b.x = b.ax + Math.cos(b.orbit) * b.radius;
-      b.y = b.ay + Math.sin(b.orbit) * b.radius * 0.62;
-    }
+  world.lives -= 1;
+  world.combo = 1;
+  world.comboTimer = 0;
+  world.trauma = CFG.juice.shakeOnHit;
+  world.hitStop = CFG.juice.hitStop;
+  burst(world, m.x, m.y, PALETTE.danger, 26, 300);
+  if (sfx) sfx.hit();
+  if (world.demo) {
+    // The title-screen demo never ends: the moth just blinks and flies on.
+    world.lives = CFG.lives;
+    m.invuln = CFG.moth.respawnInvuln;
+    return;
+  }
+  if (world.lives <= 0) {
+    world.over = true;
+    world.deathCause = cause;
+    world.banner = null; // no stale banner behind the game-over panel
+    if (sfx) sfx.gameOver();
+  } else {
+    m.x = CFG.viewW / 2;
+    m.y = CFG.viewH / 2 + 40;
+    m.vx = 0;
+    m.vy = 0;
+    m.invuln = CFG.moth.respawnInvuln;
   }
 }
 
-export function updateWorld(world, steer, actions, dt, sfx) {
+export function forceHit(world, sfx) {
+  world.moth.invuln = 0;
+  world.moth.shieldT = 0;
+  hitMoth(world, 'A thornbat got you.', sfx);
+}
+
+// ---- per-frame update ---------------------------------------------------------
+
+export function updateWorld(world, input, dt, sfx) {
   if (world.over) return;
   world.time += dt;
-  world.waveTime += dt;
-
-  // Banner countdown: the next wave starts when it runs out.
-  if (world.banner) {
-    world.bannerT -= dt;
-    if (world.bannerT <= 0) {
-      world.banner = null;
-      startWave(world, world.wave + 1);
-    }
-  }
-
-  // Golden bloom appears once per wave, a few seconds in.
-  if (!world.bloomSpawned && !world.banner && world.waveTime >= CFG.bloom.spawnAt) {
-    spawnBloom(world);
-  }
-  if (world.bloom) {
-    world.bloom.t -= dt;
-    if (world.bloom.t <= 0) world.bloom = null;
-  }
-
-  // Combo clock drains; letting it run out drops the combo back to x1.
-  if (world.comboTime > 0) {
-    world.comboTime -= dt;
-    if (world.comboTime <= 0) {
-      world.combo = 1;
-      world.comboTime = 0;
-    }
-  }
-
-  for (const a of actions) {
-    if (a === 'dash') tryDash(world, sfx);
-  }
-
-  // --- moth flight: acceleration + friction, same-frame response ---
+  world.waveTimer += dt;
+  if (!world.demo) world.stats.timeSurvived += dt;
   const m = world.moth;
+  const speedFactor = world.slowT > 0 ? CFG.boss.slowFactor : 1;
+  if (world.slowT > 0) world.slowT -= dt;
+
+  // Combo meter drains; the combo resets when it empties.
+  if (world.comboTimer > 0) {
+    world.comboTimer -= dt;
+    if (world.comboTimer <= 0) world.combo = 1;
+  }
+  if (world.comboPulse > 0) world.comboPulse -= dt;
+  if (m.invuln > 0) m.invuln -= dt;
+  if (m.dashCd > 0) m.dashCd -= dt;
+  if (m.shieldT > 0) m.shieldT -= dt;
+
+  // --- steering ---
+  const ax = input.axis();
   if (m.dashT > 0) {
     m.dashT -= dt;
-    m.vx = m.dashDir.x * CFG.moth.dashSpeed;
-    m.vy = m.dashDir.y * CFG.moth.dashSpeed;
+    m.vx = m.dashX * CFG.moth.dashSpeed;
+    m.vy = m.dashY * CFG.moth.dashSpeed;
   } else {
-    m.vx += steer.x * CFG.moth.accel * dt;
-    m.vy += steer.y * CFG.moth.accel * dt;
-    const damp = Math.exp(-CFG.moth.damp * dt);
-    if (steer.x === 0) m.vx *= damp;
-    if (steer.y === 0) m.vy *= damp;
+    m.vx += ax.x * CFG.moth.accel * dt;
+    m.vy += ax.y * CFG.moth.accel * dt;
+    const damp = Math.exp(-CFG.moth.damping * dt);
+    m.vx *= damp;
+    m.vy *= damp;
     const sp = Math.hypot(m.vx, m.vy);
     if (sp > CFG.moth.maxSpeed) {
       m.vx = (m.vx / sp) * CFG.moth.maxSpeed;
       m.vy = (m.vy / sp) * CFG.moth.maxSpeed;
     }
   }
+  if (input.take('dash') && m.dashCd <= 0 && m.dashT <= 0) {
+    const dx = ax.x !== 0 || ax.y !== 0 ? ax.x : Math.cos(m.angle);
+    const dy = ax.x !== 0 || ax.y !== 0 ? ax.y : Math.sin(m.angle);
+    const len = Math.hypot(dx, dy) || 1;
+    m.dashX = dx / len;
+    m.dashY = dy / len;
+    m.dashT = CFG.moth.dashTime;
+    m.dashCd = CFG.moth.dashCooldown;
+    m.invuln = Math.max(m.invuln, CFG.moth.dashInvuln);
+    m.dashId += 1;
+    burst(world, m.x, m.y, PALETTE.mothGlow, 8, 120);
+    if (sfx) sfx.dash();
+  }
   m.x += m.vx * dt;
   m.y += m.vy * dt;
-  m.x = Math.max(18, Math.min(CFG.field.w - 18, m.x));
-  m.y = Math.max(18, Math.min(CFG.field.h - 16, m.y));
-  if (steer.x !== 0 || steer.y !== 0) {
-    m.dashDir = { x: steer.x, y: steer.y };
-    m.face = Math.atan2(steer.y, steer.x);
+  m.x = Math.max(24, Math.min(CFG.viewW - 24, m.x));
+  m.y = Math.max(24, Math.min(CFG.groundY - 18, m.y));
+  const speed = Math.hypot(m.vx, m.vy);
+  if (speed > 40) {
+    const target = Math.atan2(m.vy, m.vx);
+    let diff = target - m.angle;
+    while (diff > Math.PI) diff -= TAU;
+    while (diff < -Math.PI) diff += TAU;
+    m.angle += diff * Math.min(1, dt * 14);
   }
-  m.wing += dt * (14 + Math.hypot(m.vx, m.vy) * 0.03);
-  if (m.dashCd > 0) m.dashCd -= dt;
-  if (m.invuln > 0) m.invuln -= dt;
+  m.flap += dt * (6 + speed * 0.03);
+  m.trail.push({ x: m.x, y: m.y });
+  if (m.trail.length > 16) m.trail.shift();
 
-  // Light trail behind the moth.
-  world.trail.push({ x: m.x, y: m.y, t: 0 });
-  if (world.trail.length > 22) world.trail.shift();
-  for (const t of world.trail) t.t += dt;
+  // --- pickups grow into the wave on a schedule ---
+  if (!world.bloomSpawned && world.waveTimer > CFG.bloom.spawnAfter && world.pollen.length > 0) {
+    const near = world.bats.length > 0 ? world.rng.pick(world.bats) : null;
+    const bx = near ? Math.max(70, Math.min(CFG.viewW - 70, near.x + world.rng.range(-160, 160))) : world.rng.range(120, CFG.viewW - 120);
+    const by = near ? Math.max(110, Math.min(520, near.y + world.rng.range(-120, 120))) : world.rng.range(140, 480);
+    placeBloom(world, bx, by);
+  }
+  if (!world.shieldSpawned && world.wave >= CFG.shieldBloom.firstWave && world.waveTimer > CFG.shieldBloom.spawnAfter) {
+    placeShieldBloom(world, world.rng.range(120, CFG.viewW - 120), world.rng.range(140, 480));
+  }
+  if (!world.petalSpawned && world.wave >= CFG.moonpetal.firstWave && world.waveTimer > CFG.moonpetal.spawnAfter) {
+    placeMoonpetal(world, world.rng.range(120, CFG.viewW - 120), world.rng.range(140, 480));
+  }
+  for (const key of ['bloom', 'shieldBloom', 'moonpetal']) {
+    const p = world[key];
+    if (p) {
+      p.t -= dt;
+      if (p.t <= 0) world[key] = null;
+    }
+  }
 
-  updateBats(world, dt);
+  // --- bats ---
+  const batSpeed = (1 + (world.wave - 1) * CFG.bats.patrolPerWave) * speedFactor;
+  for (const b of world.bats) {
+    b.t -= dt;
+    if (b.nearCd > 0) b.nearCd -= dt;
+    if (b.kind === 'patrol') {
+      const dx = m.x - b.x;
+      const dy = m.y - b.y;
+      const d = Math.hypot(dx, dy) || 1;
+      const pull = 26 * batSpeed;
+      b.vx += (dx / d) * pull * dt + Math.cos(world.time * 1.7 + b.phase) * 34 * dt;
+      b.vy += (dy / d) * pull * dt + Math.sin(world.time * 1.3 + b.phase) * 34 * dt;
+      const bs = Math.hypot(b.vx, b.vy);
+      const cap = CFG.bats.patrolBase * batSpeed;
+      if (bs > cap) { b.vx = (b.vx / bs) * cap; b.vy = (b.vy / bs) * cap; }
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.angle = Math.atan2(b.vy, b.vx);
+    } else if (b.kind === 'swooper') {
+      if (b.state === 'hover') {
+        const hx = m.x;
+        const hy = Math.max(90, m.y - 190);
+        b.x += (hx - b.x) * dt * 1.4;
+        b.y += (hy - b.y) * dt * 1.4;
+        if (b.t <= 0) { b.state = 'telegraph'; b.t = 0.55; b.tx = m.x; b.ty = m.y; }
+      } else if (b.state === 'telegraph') {
+        b.x += Math.sin(world.time * 40) * 14 * dt;
+        if (b.t <= 0) {
+          b.state = 'dive';
+          b.t = 0.7;
+          const dx = b.tx - b.x;
+          const dy = b.ty - b.y;
+          const d = Math.hypot(dx, dy) || 1;
+          b.vx = (dx / d) * CFG.bats.swooperDiveSpeed * speedFactor;
+          b.vy = (dy / d) * CFG.bats.swooperDiveSpeed * speedFactor;
+          b.angle = Math.atan2(b.vy, b.vx);
+        }
+      } else if (b.state === 'dive') {
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        if (b.t <= 0 || b.y > CFG.groundY - 40) { b.state = 'recover'; b.t = 0.9; }
+      } else {
+        b.y -= 60 * dt;
+        b.x += (m.x - b.x) * dt * 0.5;
+        if (b.t <= 0) { b.state = 'hover'; b.t = world.rng.range(0.9, 1.6); }
+      }
+    } else if (b.kind === 'spinner' && b.orbit) {
+      b.orbit.ang += b.orbit.speed * batSpeed * dt;
+      b.x = b.orbit.cx + Math.cos(b.orbit.ang) * b.orbit.r;
+      b.y = b.orbit.cy + Math.sin(b.orbit.ang) * b.orbit.r;
+      b.angle = b.orbit.ang + Math.PI / 2;
+    }
+    b.x = Math.max(20, Math.min(CFG.viewW - 20, b.x));
+    b.y = Math.max(50, Math.min(CFG.groundY - 30, b.y));
+  }
 
-  // --- pollen pickup ---
+  // --- the Grand Thornbat (boss waves) ---
+  const boss = world.boss;
+  if (boss) {
+    boss.t -= dt;
+    if (boss.flash > 0) boss.flash -= dt;
+    if (boss.nearCd > 0) boss.nearCd -= dt;
+    if (boss.state === 'hover') {
+      const dx = m.x - boss.x;
+      const dy = (m.y - 60) - boss.y;
+      const d = Math.hypot(dx, dy) || 1;
+      boss.x += (dx / d) * CFG.boss.hoverSpeed * speedFactor * dt;
+      boss.y += (dy / d) * CFG.boss.hoverSpeed * speedFactor * dt * 0.6;
+      boss.angle = Math.atan2(dy, dx);
+      if (boss.t <= 0) { boss.state = 'telegraph'; boss.t = CFG.boss.telegraphTime; boss.tx = m.x; boss.ty = m.y; }
+    } else if (boss.state === 'telegraph') {
+      boss.x += Math.sin(world.time * 30) * 10 * dt;
+      if (boss.t <= 0) {
+        boss.state = 'charge';
+        boss.t = CFG.boss.chargeTime;
+        const dx = boss.tx - boss.x;
+        const dy = boss.ty - boss.y;
+        const d = Math.hypot(dx, dy) || 1;
+        boss.vx = (dx / d) * CFG.boss.chargeSpeed;
+        boss.vy = (dy / d) * CFG.boss.chargeSpeed;
+        boss.angle = Math.atan2(boss.vy, boss.vx);
+      }
+    } else if (boss.state === 'charge') {
+      boss.x += boss.vx * dt;
+      boss.y += boss.vy * dt;
+      if (boss.t <= 0) { boss.state = 'recover'; boss.t = CFG.boss.recoverTime; }
+    } else if (boss.state === 'recover') {
+      boss.y -= 40 * dt;
+      if (boss.t <= 0) { boss.state = 'hover'; boss.t = world.rng.range(2.2, 3.2); }
+    } else if (boss.state === 'stunned') {
+      if (boss.t <= 0) { boss.state = 'hover'; boss.t = 1.2; }
+    }
+    boss.x = Math.max(60, Math.min(CFG.viewW - 60, boss.x));
+    boss.y = Math.max(80, Math.min(CFG.groundY - 60, boss.y));
+    // The boss calls in swoopers while it lives.
+    world.bossSummonT -= dt;
+    if (world.bossSummonT <= 0 && world.bats.filter((b) => b.kind === 'swooper').length < 2) {
+      spawnBat(world, 'swooper');
+      world.bossSummonT = CFG.boss.summonEvery;
+    }
+  }
+
+  // --- pollen & pickups: collection ---
   for (let i = world.pollen.length - 1; i >= 0; i--) {
     const p = world.pollen[i];
     if (Math.hypot(p.x - m.x, p.y - m.y) < CFG.pollen.collectDist) {
@@ -445,42 +471,122 @@ export function updateWorld(world, steer, actions, dt, sfx) {
       collectPollen(world, p, sfx);
     }
   }
+  const eatPickup = (key, points, label, color, apply) => {
+    const p = world[key];
+    if (!p) return;
+    if (Math.hypot(p.x - m.x, p.y - m.y) < 36) {
+      world[key] = null;
+      world.score += points;
+      floatText(world, p.x, p.y - 16, label, color, 24);
+      burst(world, p.x, p.y, color, 18, 220);
+      apply();
+    }
+  };
+  eatPickup('bloom', CFG.bloom.points, `+${CFG.bloom.points} GOLDEN BLOOM`, PALETTE.bloom, () => { if (sfx) sfx.bloom(); });
+  eatPickup('shieldBloom', CFG.shieldBloom.points, `+${CFG.shieldBloom.points} SHIELD!`, PALETTE.shield, () => {
+    m.shieldT = CFG.shieldBloom.shieldTime;
+    if (sfx) sfx.shieldGet();
+  });
+  eatPickup('moonpetal', CFG.moonpetal.points, `+${CFG.moonpetal.points} SLOW TIME!`, PALETTE.moonpetal, () => {
+    world.slowT = CFG.moonpetal.slowTime;
+    if (sfx) sfx.slowGet();
+  });
 
-  // --- golden bloom pickup ---
-  if (world.bloom && Math.hypot(world.bloom.x - m.x, world.bloom.y - m.y) < CFG.bloom.collectDist) {
-    collectBloom(world, sfx);
+  // --- bat contact, near misses, boss contact ---
+  const checkNearMiss = (ent, radius, label) => {
+    const d = Math.hypot(ent.x - m.x, ent.y - m.y);
+    if (d < radius + CFG.moth.radius) {
+      if (m.invuln > 0) return 'dodged';
+      hitMoth(world, label, sfx);
+      return 'hit';
+    }
+    if (d < CFG.nearMiss.armDist + radius) ent.nearArmed = true;
+    else if (ent.nearArmed && d > CFG.nearMiss.clearDist + radius && ent.nearCd <= 0) {
+      ent.nearArmed = false;
+      ent.nearCd = CFG.nearMiss.cooldown;
+      const pts = CFG.nearMiss.basePoints * world.combo;
+      world.score += pts;
+      world.stats.nearMisses++;
+      floatText(world, m.x, m.y - 28, `NEAR MISS +${pts}`, PALETTE.cyan, 20);
+      if (sfx) sfx.nearMiss();
+    }
+    return 'none';
+  };
+  for (const b of world.bats) {
+    if (world.over) break;
+    checkNearMiss(b, 15, 'A thornbat got you.');
+  }
+  if (boss && !world.over) {
+    const d = Math.hypot(boss.x - m.x, boss.y - m.y);
+    if (d < CFG.boss.radius + CFG.moth.radius) {
+      if (m.invuln > 0 && boss.hitByDash !== m.dashId && m.dashT > 0) {
+        // Dashed straight through the boss: it takes a hit.
+        boss.hitByDash = m.dashId;
+        boss.hp -= 1;
+        boss.flash = 0.25;
+        boss.state = 'stunned';
+        boss.t = 1.0;
+        world.score += CFG.boss.dashHitPoints;
+        floatText(world, boss.x, boss.y - 56, `+${CFG.boss.dashHitPoints} DASH HIT!`, PALETTE.gold, 24);
+        burst(world, boss.x, boss.y, PALETTE.gold, 24, 300);
+        world.trauma = Math.max(world.trauma, CFG.juice.shakeOnBossHit);
+        world.hitStop = CFG.juice.hitStopBoss;
+        if (sfx) sfx.bossHit();
+        if (boss.hp <= 0) {
+          world.boss = null;
+          world.bossDefeated = true;
+          world.score += CFG.boss.defeatPoints;
+          burst(world, boss.x, boss.y, PALETTE.bloom, 60, 420);
+          burst(world, boss.x, boss.y, PALETTE.danger, 30, 300);
+          world.banner = { text: `GRAND THORNBAT DOWN! +${CFG.boss.defeatPoints}`, sub: '', t: CFG.waves.bannerTime, dur: CFG.waves.bannerTime };
+          if (sfx) sfx.bossDie();
+        }
+      } else if (m.invuln <= 0) {
+        hitMoth(world, 'The Grand Thornbat got you.', sfx);
+      }
+    } else {
+      checkNearMiss(boss, CFG.boss.radius, 'The Grand Thornbat got you.');
+    }
   }
 
-  // --- wave clear: every pollen eaten ---
-  if (world.pollen.length === 0 && !world.banner) {
-    clearWave(world, sfx);
+  // --- particles & floats ---
+  for (let i = world.particles.length - 1; i >= 0; i--) {
+    const p = world.particles[i];
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 60 * dt;
+    if (p.life <= 0) world.particles.splice(i, 1);
+  }
+  for (let i = world.floats.length - 1; i >= 0; i--) {
+    const f = world.floats[i];
+    f.life -= dt;
+    f.y -= 34 * dt;
+    if (f.life <= 0) world.floats.splice(i, 1);
   }
 
-  // --- bat collision: a clear reason for every death ---
-  if (m.invuln <= 0) {
-    for (const b of world.bats) {
-      if (Math.hypot(b.x - m.x, b.y - m.y) < CFG.bats.hitDist) {
-        hitMoth(world, sfx);
-        break;
+  // --- wave clear ---
+  const cleared = world.pollen.length === 0 && (!world.bossWave || world.bossDefeated) && !world.pendingWave;
+  if (cleared && !world.over) {
+    const bonus = CFG.waves.clearBonusPerWave * world.wave;
+    world.score += bonus;
+    world.stats.wavesCleared++;
+    world.banner = { text: `WAVE ${world.wave} CLEAR!  +${bonus}`, sub: '', t: CFG.waves.bannerTime, dur: CFG.waves.bannerTime };
+    world.pendingWave = true;
+    if (sfx) sfx.waveClear();
+  }
+  if (world.banner) {
+    world.banner.t -= dt;
+    if (world.banner.t <= 0) {
+      world.banner = null;
+      if (world.pendingWave) {
+        world.pendingWave = false;
+        startWave(world, world.wave + 1);
       }
     }
   }
 
-  // --- particles, floating text, shake ---
-  for (let i = world.particles.length - 1; i >= 0; i--) {
-    const p = world.particles[i];
-    p.t += dt;
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.vx *= Math.exp(-2 * dt);
-    p.vy *= Math.exp(-2 * dt);
-    if (p.t >= p.life) world.particles.splice(i, 1);
-  }
-  for (let i = world.floats.length - 1; i >= 0; i--) {
-    const f = world.floats[i];
-    f.t += dt;
-    f.y -= 34 * dt;
-    if (f.t >= f.life) world.floats.splice(i, 1);
-  }
-  if (world.shake > 0) world.shake = Math.max(0, world.shake - dt * 26);
+  // --- juice decay ---
+  if (world.trauma > 0) world.trauma = Math.max(0, world.trauma - CFG.juice.shakeDecay * dt);
+  if (world.hitStop > 0) world.hitStop -= dt;
 }
