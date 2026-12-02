@@ -1,96 +1,90 @@
-// Keyboard + mouse input. Keys are tracked while held for steering; every
-// press also queues its actions, and one key may queue several actions at once
-// (Space is both "confirm" and "dash"), so a dash is never swallowed by the
-// start-screen confirm that shares its key.
-export const ACTIONS = {
-  CONFIRM: 'confirm',
-  DASH: 'dash',
-  PAUSE: 'pause',
-  MUTE: 'mute',
-};
+// MOTHLIGHT — keyboard and mouse input.
+// Held keys steer the moth; discrete actions (confirm, dash, pause, mute) are
+// queued per key press, and one press queues EVERY action it maps to, so a
+// Space press that starts the game also dashes on the very same frame instead
+// of being swallowed by the start confirm.
 
 const KEY_ACTIONS = {
-  Space: [ACTIONS.CONFIRM, ACTIONS.DASH],
-  Enter: [ACTIONS.CONFIRM],
-  KeyP: [ACTIONS.PAUSE],
-  Escape: [ACTIONS.PAUSE],
-  KeyM: [ACTIONS.MUTE],
+  Space: ['confirm', 'dash'],
+  Enter: ['confirm'],
+  KeyP: ['pause'],
+  Escape: ['pause'],
+  KeyM: ['mute'],
 };
 
-const STEER_KEYS = {
-  KeyW: [0, -1],
-  ArrowUp: [0, -1],
-  KeyS: [0, 1],
-  ArrowDown: [0, 1],
-  KeyA: [-1, 0],
-  ArrowLeft: [-1, 0],
-  KeyD: [1, 0],
-  ArrowRight: [1, 0],
-};
+const STEER_KEYS = new Set([
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'KeyW', 'KeyA', 'KeyS', 'KeyD',
+]);
 
-export function createInput(canvas) {
-  const held = new Set();
-  const queue = [];
+export class Input {
+  constructor(canvas) {
+    this.held = new Set();
+    this.queue = []; // discrete actions, in press order
+    this.onFirstGesture = null; // called once, to unlock audio
 
-  function onKeyDown(event) {
-    if (event.code in STEER_KEYS || event.code === 'Space') event.preventDefault();
-    if (event.repeat) return;
-    held.add(event.code);
-    const actions = KEY_ACTIONS[event.code];
-    if (actions) {
-      for (const a of actions) queue.push(a);
+    window.addEventListener('keydown', (e) => {
+      if (STEER_KEYS.has(e.code) || e.code === 'Space') e.preventDefault();
+      if (e.repeat) return;
+      this.held.add(e.code);
+      const actions = KEY_ACTIONS[e.code];
+      if (actions) for (const a of actions) this.queue.push(a);
+      this.gesture();
+    });
+    window.addEventListener('keyup', (e) => {
+      this.held.delete(e.code);
+    });
+    window.addEventListener('blur', () => {
+      this.held.clear();
+    });
+    canvas.addEventListener('mousedown', () => {
+      this.queue.push('confirm');
+      this.gesture();
+    });
+  }
+
+  gesture() {
+    if (this.onFirstGesture) {
+      const fn = this.onFirstGesture;
+      this.onFirstGesture = null;
+      fn();
     }
   }
 
-  function onKeyUp(event) {
-    held.delete(event.code);
-  }
-
-  function onPointerDown(event) {
-    event.preventDefault();
-    queue.push(ACTIONS.CONFIRM);
-  }
-
-  function onBlur() {
-    held.clear();
-  }
-
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  window.addEventListener('blur', onBlur);
-  canvas.addEventListener('pointerdown', onPointerDown);
-
-  // Current steering vector from held keys, normalised (8-way).
-  function steer() {
+  // Steering axis from held keys, -1..1 per component, normalized.
+  axis() {
     let x = 0;
     let y = 0;
-    for (const code of held) {
-      const v = STEER_KEYS[code];
-      if (v) {
-        x += v[0];
-        y += v[1];
-      }
+    if (this.held.has('ArrowLeft') || this.held.has('KeyA')) x -= 1;
+    if (this.held.has('ArrowRight') || this.held.has('KeyD')) x += 1;
+    if (this.held.has('ArrowUp') || this.held.has('KeyW')) y -= 1;
+    if (this.held.has('ArrowDown') || this.held.has('KeyS')) y += 1;
+    if (x !== 0 && y !== 0) {
+      const inv = 1 / Math.hypot(x, y);
+      x *= inv;
+      y *= inv;
     }
-    if (x === 0 && y === 0) return { x: 0, y: 0 };
-    const len = Math.hypot(x, y);
-    return { x: x / len, y: y / len };
+    return { x, y };
   }
 
-  // Take every queued action since the last drain, in order.
-  function drain() {
-    if (queue.length === 0) return [];
-    const out = queue.splice(0, queue.length);
-    return out;
+  // Take every queued action of one kind (usually 0 or 1).
+  take(action) {
+    let found = false;
+    this.queue = this.queue.filter((a) => {
+      if (a === action) {
+        found = true;
+        return false;
+      }
+      return true;
+    });
+    return found;
   }
 
-  function clear() {
-    queue.length = 0;
-    held.clear();
+  hasQueued(action) {
+    return this.queue.includes(action);
   }
 
-  function clearQueueOnly() {
-    queue.length = 0;
+  clearQueue() {
+    this.queue.length = 0;
   }
-
-  return { steer, drain, clear, clearQueueOnly };
 }
