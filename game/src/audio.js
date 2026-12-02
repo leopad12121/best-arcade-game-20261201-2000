@@ -1,7 +1,8 @@
-// Synthesized WebAudio sound effects only — no audio files, no network.
-// Every sound is a short oscillator (or filtered-noise) envelope built on the fly.
-// The context is created lazily on the first user gesture; if audio is
-// unavailable the whole module silently no-ops.
+// MOTHLIGHT — synthesized sound effects, WebAudio only, no audio files.
+// Every sound is a short oscillator/noise envelope built at play time, so the
+// game ships no samples and makes no network request. The context is created
+// lazily on the first user gesture; headless play simply stays silent.
+
 export class Sfx {
   constructor() {
     this.ctx = null;
@@ -9,59 +10,52 @@ export class Sfx {
     this.master = null;
   }
 
+  // Create (or resume) the audio context. Safe to call repeatedly.
   ensure() {
-    if (this.ctx) return true;
     try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return false;
-      this.ctx = new AC();
-      this.master = this.ctx.createGain();
-      this.master.gain.value = 0.5;
-      this.master.connect(this.ctx.destination);
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.5;
+        this.master.connect(this.ctx.destination);
+      }
+      if (this.ctx.state === 'suspended') void this.ctx.resume();
     } catch {
       this.ctx = null;
-      return false;
-    }
-    return true;
-  }
-
-  unlock() {
-    if (this.ensure() && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
     }
   }
 
-  toggleMute() {
-    this.muted = !this.muted;
-    if (this.master) this.master.gain.value = this.muted ? 0 : 0.5;
-    return this.muted;
+  setMuted(muted) {
+    this.muted = muted;
+    if (this.master) this.master.gain.value = muted ? 0 : 0.5;
   }
 
-  // A single tone with a pitch slide and an exponential fade.
-  tone(freqFrom, freqTo, dur, type, vol, delay = 0) {
-    if (this.muted || !this.ensure()) return;
+  // A single oscillator note with a pitch glide and an exponential decay.
+  tone(freq0, freq1, dur, type, vol, delay = 0) {
+    if (!this.ctx || this.muted) return;
     try {
       const t0 = this.ctx.currentTime + delay;
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = type;
-      osc.frequency.setValueAtTime(freqFrom, t0);
-      osc.frequency.exponentialRampToValueAtTime(Math.max(1, freqTo), t0 + dur);
-      gain.gain.setValueAtTime(0, t0);
-      gain.gain.linearRampToValueAtTime(vol, t0 + 0.008);
+      osc.frequency.setValueAtTime(Math.max(20, freq0), t0);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, freq1), t0 + dur);
+      gain.gain.setValueAtTime(vol, t0);
       gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
       osc.connect(gain);
       gain.connect(this.master);
       osc.start(t0);
-      osc.stop(t0 + dur + 0.05);
+      osc.stop(t0 + dur + 0.02);
     } catch {
-      // Audio must never break the game.
+      // audio is decoration; never let it break the game
     }
   }
 
-  // Filtered noise burst (whoosh / thud body).
-  noise(dur, filterFreq, vol, delay = 0) {
-    if (this.muted || !this.ensure()) return;
+  // Filtered noise burst (whooshes, shatters, thuds).
+  noise(dur, vol, freq, delay = 0) {
+    if (!this.ctx || this.muted) return;
     try {
       const t0 = this.ctx.currentTime + delay;
       const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
@@ -72,7 +66,7 @@ export class Sfx {
       src.buffer = buf;
       const filter = this.ctx.createBiquadFilter();
       filter.type = 'bandpass';
-      filter.frequency.value = filterFreq;
+      filter.frequency.value = freq;
       filter.Q.value = 0.8;
       const gain = this.ctx.createGain();
       gain.gain.setValueAtTime(vol, t0);
@@ -82,46 +76,70 @@ export class Sfx {
       gain.connect(this.master);
       src.start(t0);
     } catch {
-      // Audio must never break the game.
+      // ignore
     }
   }
 
-  // Pollen pickup: the blip climbs a little with the combo.
+  // Pollen eaten: a blip that climbs the scale with the combo.
   collect(combo) {
-    const base = 520 + Math.min(combo, 8) * 55;
-    this.tone(base, base * 1.6, 0.09, 'sine', 0.22);
+    const base = 520 * Math.pow(1.059, Math.min(combo, 8));
+    this.tone(base, base * 1.6, 0.12, 'sine', 0.22);
+    this.tone(base * 2, base * 2.4, 0.08, 'triangle', 0.08);
   }
 
   dash() {
-    this.noise(0.22, 1400, 0.25);
-    this.tone(300, 900, 0.16, 'sine', 0.1);
+    this.noise(0.22, 0.25, 1400);
+    this.tone(300, 90, 0.18, 'sine', 0.12);
   }
 
   hit() {
     this.tone(160, 55, 0.28, 'sawtooth', 0.3);
-    this.noise(0.18, 300, 0.3);
+    this.noise(0.2, 0.3, 300);
+  }
+
+  shieldBreak() {
+    this.tone(1400, 2400, 0.16, 'triangle', 0.2);
+    this.noise(0.25, 0.2, 3200);
+  }
+
+  shieldGet() {
+    this.tone(660, 990, 0.18, 'sine', 0.18);
+    this.tone(990, 1320, 0.22, 'sine', 0.15, 0.08);
+  }
+
+  slowGet() {
+    this.tone(880, 440, 0.5, 'sine', 0.14);
+    this.tone(1320, 660, 0.5, 'triangle', 0.08, 0.05);
   }
 
   bloom() {
-    // Bright little chime: three rising notes.
-    this.tone(880, 880, 0.12, 'sine', 0.2);
-    this.tone(1108, 1108, 0.12, 'sine', 0.2, 0.07);
-    this.tone(1318, 1318, 0.2, 'sine', 0.22, 0.14);
+    [523, 659, 784, 1047].forEach((f, i) => this.tone(f, f, 0.22, 'sine', 0.16, i * 0.07));
+  }
+
+  nearMiss() {
+    this.tone(1800, 2400, 0.07, 'square', 0.07);
   }
 
   waveClear() {
-    // Short rising arpeggio.
-    const notes = [523, 659, 784, 1046];
-    notes.forEach((f, i) => this.tone(f, f, 0.14, 'triangle', 0.2, i * 0.08));
+    [392, 523, 659, 784].forEach((f, i) => this.tone(f, f * 1.01, 0.2, 'triangle', 0.18, i * 0.09));
+  }
+
+  bossRoar() {
+    this.tone(90, 45, 0.7, 'sawtooth', 0.32);
+    this.noise(0.6, 0.22, 180);
+  }
+
+  bossHit() {
+    this.tone(220, 110, 0.2, 'square', 0.25);
+    this.noise(0.15, 0.25, 700);
+  }
+
+  bossDie() {
+    [330, 262, 196, 131].forEach((f, i) => this.tone(f, f * 0.94, 0.3, 'sawtooth', 0.2, i * 0.1));
+    this.noise(0.7, 0.3, 240, 0.1);
   }
 
   gameOver() {
-    // Slow descending line.
-    const notes = [392, 330, 262, 196];
-    notes.forEach((f, i) => this.tone(f, f * 0.94, 0.3, 'triangle', 0.22, i * 0.16));
-  }
-
-  click() {
-    this.tone(700, 700, 0.05, 'sine', 0.12);
+    [392, 330, 262, 196].forEach((f, i) => this.tone(f, f * 0.97, 0.42, 'triangle', 0.2, i * 0.22));
   }
 }
